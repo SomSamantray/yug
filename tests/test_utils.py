@@ -24,16 +24,42 @@ from yug.utils import (
         ("15MIN", "15T"),
         ("ME", "M"),  # pandas >= 2.2 spelling of month-end
         ("MS", "M"),
+        ("3MS", "3M"),
         ("QE", "Q"),
+        ("Y", "A"),  # pandas >= 2.2 Period.freqstr for yearly periods
+        ("Y-DEC", "A"),
+        ("2Y-MAR", "2A"),
         ("YE", "A"),
         ("W-SUN", "W"),  # anchored offsets drop their anchor
         ("H", "H"),
+        ("ms", "U"),  # milliseconds must not upper-case into MS (month-start)
+        ("100ms", "100U"),
+        ("us", "U"),
+        ("ns", "U"),
+        ("L", "U"),
+        ("U", "U"),
+        ("N", "U"),
         (None, "D"),  # missing frequency falls back to daily
         ("", "D"),
     ],
 )
 def test_normalize_freq(raw, expected):
     assert normalize_freq(raw) == expected
+
+
+def test_yearly_and_millisecond_pandas_periods_map_to_expected_buckets():
+    pd = pytest.importorskip("pandas")
+    from yug.gluonts_adapter import _entry_freq
+
+    yearly = _entry_freq({"start": pd.Period("2020-01-01", freq="Y")}, "D")
+    assert yearly == "A"
+    assert freq_id(yearly) == [7, 1]
+
+    millis = _entry_freq({"start": pd.Period("2020-01-01", freq="ms")}, "D")
+    assert millis == "U"
+    assert freq_id(millis) == [8, 1]
+    # Idempotent when pipeline.predict normalizes the adapter's frequency again.
+    assert normalize_freq(millis) == "U"
 
 
 @pytest.mark.parametrize(

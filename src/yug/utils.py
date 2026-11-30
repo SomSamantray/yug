@@ -46,6 +46,7 @@ _PANDAS_TO_MODEL = {
     "MS": "M",
     "QE": "Q",
     "QS": "Q",
+    "Y": "A",
     "YE": "A",
     "YS": "A",
     "AE": "A",
@@ -54,20 +55,31 @@ _PANDAS_TO_MODEL = {
     "BAS": "A",
 }
 
+# Sub-second pandas aliases have no bucket in FREQ_CORE. Match them before
+# upper-casing so lowercase "ms" (milliseconds) is not turned into "MS"
+# (month-start) and routed to the monthly bucket.
+_SUBSECOND_ALIASES = frozenset({"ms", "us", "ns", "L", "U", "N"})
+
 
 def normalize_freq(freq: str | None) -> str:
     """Map a pandas offset alias onto the model's frequency vocabulary.
 
-    ``"15MIN" -> "15T"``, ``"ME" -> "M"``, ``"W-SUN" -> "W"``. Anything
-    unrecognised is passed through upper-cased and will land in the "unknown"
-    bucket at :func:`freq_id` time.
+    ``"15MIN" -> "15T"``, ``"ME" -> "M"``, ``"Y-DEC" -> "A"``, ``"W-SUN" -> "W"``.
+    Sub-second aliases (``"ms"``, ``"us"``, ``"ns"``, ``"L"``, ``"U"``, ``"N"``)
+    map to ``"U"`` before upper-casing so lowercase ``"ms"`` (milliseconds) does
+    not collide with ``"MS"`` (month-start). Anything else unrecognised is passed
+    through upper-cased and will land in the "unknown" bucket at :func:`freq_id`
+    time.
     """
     if not isinstance(freq, str) or not freq:
         return "D"
     freq = freq.split("-")[0]
     match = re.fullmatch(r"(\d+)?(.*)", freq)
     scale_str, core = match.groups() if match else ("", freq)
-    core_mapped = _PANDAS_TO_MODEL.get(core.upper(), core.upper())
+    if core in _SUBSECOND_ALIASES:
+        core_mapped = "U"
+    else:
+        core_mapped = _PANDAS_TO_MODEL.get(core.upper(), core.upper())
     return f"{scale_str}{core_mapped}" if scale_str else core_mapped
 
 
