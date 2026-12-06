@@ -263,7 +263,7 @@ class QuantileSampler:
             q0 = qf[lo_idx, 0].astype(np.float64)
             q1 = qf[lo_idx, 1].astype(np.float64)
             sigma_lo = (q1 - q0) / self._dz_lo
-            z = ndtri(us[lo_idx])[:, None]
+            z = ndtri(np.clip(us[lo_idx], 1e-12, lo))[:, None]
             res[lo_idx] = (q0 + (z - self._z_lo) * sigma_lo).astype(np.float32)
 
         hi_idx = np.nonzero(us > hi)[0]
@@ -271,7 +271,7 @@ class QuantileSampler:
             q_end = qf[hi_idx, -1].astype(np.float64)
             q_prev = qf[hi_idx, -2].astype(np.float64)
             sigma_hi = (q_end - q_prev) / self._dz_hi
-            z = ndtri(us[hi_idx])[:, None]
+            z = ndtri(np.clip(us[hi_idx], hi, 1.0 - 1e-12))[:, None]
             res[hi_idx] = (q_end + (z - self._z_hi) * sigma_hi).astype(np.float32)
 
         return res
@@ -301,11 +301,20 @@ def mix_quantile_bands(
     if arr.ndim != 3:
         raise ValueError(f"bands must have shape (K, Q, T), got {arr.shape}")
     k, n_q, t_len = arr.shape
-    levels = np.asarray(quantile_levels, dtype=np.float64)
-    if levels.size != n_q:
+    levels_list = [float(q) for q in quantile_levels]
+    if len(levels_list) != n_q:
         raise ValueError(
-            f"bands has {n_q} quantiles but {levels.size} quantile_levels were given"
+            f"bands has {n_q} quantiles but {len(levels_list)} quantile_levels were given"
         )
+    if n_q < 2:
+        raise ValueError("need at least two quantile levels to mix")
+    if levels_list != sorted(levels_list) or any(
+        not (0.0 < q < 1.0) for q in levels_list
+    ):
+        raise ValueError(
+            f"quantile_levels must be ascending values in (0, 1), got {levels_list}"
+        )
+    levels = np.asarray(levels_list, dtype=np.float64)
     if k == 0:
         raise ValueError("bands must contain at least one component")
     if k == 1:
@@ -338,11 +347,13 @@ def mix_quantile_bands(
     safe_sigma_lo = np.where(has_lo_tail, sigma_lo, 1.0)
     safe_sigma_hi = np.where(has_hi_tail, sigma_hi, 1.0)
 
-    y_min = np.min(q_lo, axis=0) - 1.5 * np.max(sigma_lo, axis=0)
-    y_max = np.max(q_hi, axis=0) + 1.5 * np.max(sigma_hi, axis=0)
-    span = np.maximum(y_max - y_min, 1e-6)
-    y_min = y_min - 0.05 * span
-    y_max = y_max + 0.05 * span
+    # Every target quantile q in [q_0, q_{Q-1}] of F = sum_k w_k F_k is bounded
+    # tightly by [min_k q_{k,0}, max_k q_{k,Q-1}].
+    y_min = np.min(q_lo, axis=0)
+    y_max = np.max(q_hi, axis=0)
+    pad = np.where(y_max - y_min < 1e-12, 1e-6, 0.0)
+    y_min = y_min - pad
+    y_max = y_max + pad
 
     dq = np.diff(levels)
     dy = np.diff(qf, axis=1)

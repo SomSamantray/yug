@@ -30,6 +30,34 @@ import torch
 __all__ = ["YugConfig", "InferenceConfig", "PredictionConfig", "default_device"]
 
 
+def _validate_rollout_options(
+    *,
+    sampling: str,
+    tail_mode: str,
+    multivariate_rollout: str,
+    context_scales: tuple[float, ...] | list[float] | None,
+) -> tuple[float, ...] | None:
+    """Validate shared rollout/decoding options for PredictionConfig and YugPipeline."""
+    if sampling not in ("lhs", "iid"):
+        raise ValueError(f"sampling must be 'lhs' or 'iid', got {sampling!r}")
+    if tail_mode not in ("continuous", "legacy"):
+        raise ValueError(f"tail_mode must be 'continuous' or 'legacy', got {tail_mode!r}")
+    if multivariate_rollout not in ("cached_univariate", "tiled"):
+        raise ValueError(
+            "multivariate_rollout must be 'cached_univariate' or 'tiled', "
+            f"got {multivariate_rollout!r}"
+        )
+    if context_scales is None:
+        return None
+    scales = tuple(float(s) for s in context_scales)
+    if not scales or any(not (0.0 < s <= 1.0) for s in scales):
+        raise ValueError(
+            "context_scales must be a non-empty sequence of values in (0, 1], "
+            f"got {context_scales!r}"
+        )
+    return scales
+
+
 def default_device() -> str:
     """``"cuda"`` when an accelerator is present, otherwise ``"cpu"``."""
     return "cuda" if torch.cuda.is_available() else "cpu"
@@ -269,22 +297,9 @@ class PredictionConfig:
             raise ValueError(f"pad_side must be 'left' or 'right', got {self.pad_side!r}")
         if self.num_samples < 1:
             raise ValueError(f"num_samples must be >= 1, got {self.num_samples}")
-        if self.sampling not in ("lhs", "iid"):
-            raise ValueError(f"sampling must be 'lhs' or 'iid', got {self.sampling!r}")
-        if self.tail_mode not in ("continuous", "legacy"):
-            raise ValueError(
-                f"tail_mode must be 'continuous' or 'legacy', got {self.tail_mode!r}"
-            )
-        if self.multivariate_rollout not in ("cached_univariate", "tiled"):
-            raise ValueError(
-                "multivariate_rollout must be 'cached_univariate' or 'tiled', "
-                f"got {self.multivariate_rollout!r}"
-            )
-        if self.context_scales is not None:
-            scales = tuple(float(s) for s in self.context_scales)
-            if not scales or any(s <= 0.0 or s > 1.0 for s in scales):
-                raise ValueError(
-                    "context_scales must be a non-empty sequence of values in (0, 1], "
-                    f"got {self.context_scales!r}"
-                )
-            self.context_scales = scales
+        self.context_scales = _validate_rollout_options(
+            sampling=self.sampling,
+            tail_mode=self.tail_mode,
+            multivariate_rollout=self.multivariate_rollout,
+            context_scales=self.context_scales,
+        )

@@ -101,6 +101,7 @@ def test_inference_config_derives_from_the_architecture():
         {"context_scales": ()},
         {"context_scales": (1.5,)},
         {"context_scales": (0.0,)},
+        {"context_scales": (float("nan"),)},
     ],
 )
 def test_prediction_config_rejects_nonsense(kwargs):

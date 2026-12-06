@@ -269,5 +269,16 @@ def test_mix_quantile_bands_validates_inputs():
         mix_quantile_bands(np.zeros((3, 5)), levels)
     with pytest.raises(ValueError, match="quantile_levels"):
         mix_quantile_bands(np.zeros((2, 4, 5)), levels)
+    with pytest.raises(ValueError, match="at least two"):
+        mix_quantile_bands(np.zeros((2, 1, 5)), [0.5])
+    with pytest.raises(ValueError, match="ascending"):
+        mix_quantile_bands(np.zeros((2, 3, 5)), [0.9, 0.5, 0.1])
     with pytest.raises(ValueError, match="weights"):
         mix_quantile_bands(np.zeros((2, 3, 5)), levels, weights=[-1.0, 1.0])
+
+
+def test_continuous_sampler_stays_finite_on_extreme_unit_draws():
+    sampler = QuantileSampler(LEVELS, tail_mode="continuous")
+    qf = np.tile(np.array([-1.0, -0.5, 0.0, 2.0], dtype=np.float32)[:, None], (2, 1, 4))
+    drawn = sampler(qf, np.array([0.0, 1.0]))
+    assert np.isfinite(drawn).all()

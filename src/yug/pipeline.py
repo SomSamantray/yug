@@ -35,7 +35,13 @@ import numpy as np
 import torch
 
 from .base import BaseForecastPipeline, ContextLike, QuantileForecast
-from .configs import InferenceConfig, PredictionConfig, YugConfig, default_device
+from .configs import (
+    InferenceConfig,
+    PredictionConfig,
+    YugConfig,
+    _validate_rollout_options,
+    default_device,
+)
 from .engine import CachedUnivariateEngine
 from .forecaster import YugForecaster, load_state_dict_from_file
 from .model import Yug_Model
@@ -369,19 +375,17 @@ class YugPipeline(BaseForecastPipeline):
             raise ValueError(f"engine must be 'cached' or 'exact', got {engine_mode!r}")
 
         sampling_mode = sampling or d.sampling
-        if sampling_mode not in ("lhs", "iid"):
-            raise ValueError(f"sampling must be 'lhs' or 'iid', got {sampling_mode!r}")
         t_mode = tail_mode or d.tail_mode
-        if t_mode not in ("continuous", "legacy"):
-            raise ValueError(
-                f"tail_mode must be 'continuous' or 'legacy', got {t_mode!r}"
-            )
         mv_mode = multivariate_rollout or d.multivariate_rollout
-        if mv_mode not in ("cached_univariate", "tiled"):
-            raise ValueError(
-                "multivariate_rollout must be 'cached_univariate' or 'tiled', "
-                f"got {mv_mode!r}"
-            )
+        raw_scales = d.context_scales if context_scales is _UNSET else context_scales
+        scales = _validate_rollout_options(
+            sampling=sampling_mode,
+            tail_mode=t_mode,
+            multivariate_rollout=mv_mode,
+            context_scales=(
+                None if raw_scales is None else tuple(float(s) for s in raw_scales)
+            ),
+        )
         direct_first = (
             d.direct_first_block
             if direct_first_block is None
@@ -392,17 +396,6 @@ class YugPipeline(BaseForecastPipeline):
             if preserve_non_negative is None
             else bool(preserve_non_negative)
         )
-        if context_scales is _UNSET:
-            scales: tuple[float, ...] | None = d.context_scales
-        elif context_scales is None:
-            scales = None
-        else:
-            scales = tuple(float(s) for s in context_scales)
-            if not scales or any(s <= 0.0 or s > 1.0 for s in scales):
-                raise ValueError(
-                    "context_scales must be a non-empty sequence of values in (0, 1], "
-                    f"got {context_scales!r}"
-                )
 
         series_list = _as_series_list(context)
         freqs = _broadcast_freq(freq, len(series_list))
@@ -633,6 +626,13 @@ class YugPipeline(BaseForecastPipeline):
             torch.from_numpy(mask).to(self.device),
         )
 
+    def _block_to_patches(self, block: np.ndarray, n_paths: int) -> torch.Tensor:
+        return torch.from_numpy(
+            np.ascontiguousarray(
+                block.reshape(n_paths, self._output_patches, self._patch_len)
+            )
+        ).to(self.device, dtype=torch.float32)
+
     def _rollout_cached(
         self,
         target: np.ndarray,
@@ -692,12 +692,7 @@ class YugPipeline(BaseForecastPipeline):
             collected[:, step * self._output_len : (step + 1) * self._output_len] = block
 
             if step < n_steps - 1:
-                new = torch.from_numpy(
-                    np.ascontiguousarray(
-                        block.reshape(n_paths, self._output_patches, self._patch_len)
-                    )
-                ).to(self.device, dtype=torch.float32)
-                qf_device = eng.extend(new)
+                qf_device = eng.extend(self._block_to_patches(block, n_paths))
 
         return collected
 
@@ -828,12 +823,7 @@ class YugPipeline(BaseForecastPipeline):
             collected[:, : self._output_len] = block
 
             for step in range(1, n_steps):
-                new = torch.from_numpy(
-                    np.ascontiguousarray(
-                        block.reshape(n_paths, self._output_patches, patch_len)
-                    )
-                ).to(self.device, dtype=torch.float32)
-                qf_device = eng.extend(new)
+                qf_device = eng.extend(self._block_to_patches(block, n_paths))
                 qf = np.sort(qf_device.float().cpu().numpy(), axis=1)
                 us = self._draw_uniforms(n_paths, step, rng)
                 block = sampler(qf, us)
