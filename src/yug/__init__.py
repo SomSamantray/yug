@@ -21,7 +21,7 @@ from .engine import CachedUnivariateEngine
 from .forecaster import ForecastResult, YugForecaster
 from .model import Yug_Model
 from .pipeline import YugPipeline
-from .utils import QuantileSampler, freq_id, normalize_freq
+from .utils import QuantileSampler, freq_id, mix_quantile_bands, normalize_freq
 
 #: Alias matching the class name used in the reference research scripts.
 Yug = Yug_Model
@@ -43,6 +43,7 @@ __all__ = [
     "ForecastResult",
     "CachedUnivariateEngine",
     "QuantileSampler",
+    "mix_quantile_bands",
     "normalize_freq",
     "freq_id",
 ]

@@ -195,6 +195,9 @@ class CachedUnivariateEngine:
         m2 = torch.cumsum((x_flat - sm) * (x_flat - cm) * mask_f, 1)
         if state is not None:
             m2 = m2 + state.m2.unsqueeze(1)
+        # Match CausalReversibleInstanceNorm: float32 cancellation on long flat,
+        # large-magnitude stretches can round the running sum slightly negative.
+        m2 = m2.clamp(min=0.0)
 
         c_std = torch.sqrt(m2 / safe_n + self.eps)
 

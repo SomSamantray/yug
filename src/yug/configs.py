@@ -30,6 +30,34 @@ import torch
 __all__ = ["YugConfig", "InferenceConfig", "PredictionConfig", "default_device"]
 
 
+def _validate_rollout_options(
+    *,
+    sampling: str,
+    tail_mode: str,
+    multivariate_rollout: str,
+    context_scales: tuple[float, ...] | list[float] | None,
+) -> tuple[float, ...] | None:
+    """Validate shared rollout/decoding options for PredictionConfig and YugPipeline."""
+    if sampling not in ("lhs", "iid"):
+        raise ValueError(f"sampling must be 'lhs' or 'iid', got {sampling!r}")
+    if tail_mode not in ("continuous", "legacy"):
+        raise ValueError(f"tail_mode must be 'continuous' or 'legacy', got {tail_mode!r}")
+    if multivariate_rollout not in ("cached_univariate", "tiled"):
+        raise ValueError(
+            "multivariate_rollout must be 'cached_univariate' or 'tiled', "
+            f"got {multivariate_rollout!r}"
+        )
+    if context_scales is None:
+        return None
+    scales = tuple(float(s) for s in context_scales)
+    if not scales or any(not (0.0 < s <= 1.0) for s in scales):
+        raise ValueError(
+            "context_scales must be a non-empty sequence of values in (0, 1], "
+            f"got {context_scales!r}"
+        )
+    return scales
+
+
 def default_device() -> str:
     """``"cuda"`` when an accelerator is present, otherwise ``"cpu"``."""
     return "cuda" if torch.cuda.is_available() else "cpu"
@@ -210,15 +238,57 @@ class PredictionConfig:
         ``"left"`` keeps the forecast origin on the final real observation and
         is the only side you should normally use; ``"right"`` places the origin
         ``pad_len`` steps past the last real point.
+
+    ``sampling``
+        ``"lhs"`` (default) draws stratified Latin Hypercube uniforms per
+        rollout step (independently shuffled across paths after step 0),
+        reducing Monte Carlo variance without bias. ``"iid"`` uses raw i.i.d.
+        uniforms.
+
+    ``tail_mode``
+        ``"continuous"`` (default) extrapolates draws outside
+        ``[q_min, q_max]`` with endpoint-pinned local-slope Gaussian tails so
+        skewed distributions stay continuous and monotone. ``"legacy"`` uses
+        the symmetric median-centred Gaussian tail.
+
+    ``direct_first_block``
+        When ``True`` (default), returns the model's sorted quantile head
+        directly for the first ``output_dim`` forecast steps instead of
+        re-estimating empirical quantiles from sampled trajectories,
+        eliminating Monte Carlo error on single-block horizons.
+
+    ``context_scales``
+        Fractions in ``(0, 1]`` of ``context_length`` to ensemble via exact
+        mixture-CDF inversion (default ``(1.0, 0.5)``, i.e. 2048 and 1024
+        points when history exceeds 1024). Duplicate scales for shorter
+        series collapse automatically to a single pass. Set to ``None`` or
+        ``(1.0,)`` to disable multi-context ensembling.
+
+    ``multivariate_rollout``
+        ``"cached_univariate"`` (default) uses the full covariate-conditioned
+        network for the first block (where covariates are observed) and rolls
+        later blocks forward through the KV-cached univariate engine, avoiding
+        scale-corrupting target-tiling into covariate channels. ``"tiled"``
+        preserves the legacy target-tiling rollout.
+
+    ``preserve_non_negative``
+        When ``True`` (default), clamps negative predicted quantiles to zero
+        if every finite observation in the target context is non-negative.
     """
 
     context_length: int | None = 2048
     prediction_length: int | None = None
-    num_samples: int = 100
+    num_samples: int = 64
     engine: str = "cached"
     pad_side: str = "left"
     seed: int = 0
     quantile_levels: list[float] | None = None
+    sampling: str = "lhs"
+    tail_mode: str = "continuous"
+    direct_first_block: bool = True
+    context_scales: tuple[float, ...] | None = (1.0, 0.5)
+    multivariate_rollout: str = "cached_univariate"
+    preserve_non_negative: bool = True
 
     def __post_init__(self) -> None:
         if self.engine not in ("cached", "exact"):
@@ -227,3 +297,9 @@ class PredictionConfig:
             raise ValueError(f"pad_side must be 'left' or 'right', got {self.pad_side!r}")
         if self.num_samples < 1:
             raise ValueError(f"num_samples must be >= 1, got {self.num_samples}")
+        self.context_scales = _validate_rollout_options(
+            sampling=self.sampling,
+            tail_mode=self.tail_mode,
+            multivariate_rollout=self.multivariate_rollout,
+            context_scales=self.context_scales,
+        )

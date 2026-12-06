@@ -383,7 +383,9 @@ def test_covariate_forecast_does_not_depend_on_what_ran_before(staged_checkpoint
 
 
 def test_covariate_rollout_encodes_the_shared_context_once(pipeline, series):
-    """Every path holds the same context at step 0, so one record serves them all."""
+    """Step 0 encodes the shared covariate context once; default cached_univariate
+    continues on the KV-cached univariate engine while legacy tiled mode re-runs
+    the multivariate forecaster per path."""
     stack = _covariate_stack(series)
     pipeline.predict([stack], 8, num_samples=2, seed=0)  # builds the forecaster
     calls: list[int] = []
@@ -398,8 +400,19 @@ def test_covariate_rollout_encodes_the_shared_context_once(pipeline, series):
     pipeline.predict([stack], horizon, num_samples=25, seed=0)
     assert calls == [1]
 
+    # Default cached_univariate continuation avoids per-path multivariate re-runs.
     calls.clear()
-    pipeline.predict([stack], 2 * horizon, num_samples=25, seed=0)
+    out_cached = pipeline.predict([stack], 2 * horizon, num_samples=25, seed=0).values
+    assert calls == [1]
+    assert out_cached.shape == (1, 3, 2 * horizon)
+    assert np.isfinite(out_cached).all()
+    assert (np.diff(out_cached, axis=1) >= -1e-5).all()
+
+    # Legacy tiled rollout remains opt-in and runs the multivariate forecaster on step 1.
+    calls.clear()
+    pipeline.predict(
+        [stack], 2 * horizon, num_samples=25, seed=0, multivariate_rollout="tiled"
+    )
     assert calls == [1, 25]  # paths diverge after step 0
 
 
@@ -432,3 +445,109 @@ def test_all_missing_series_does_not_disturb_its_neighbours(pipeline, series):
     together = pipeline.predict([series, empty, series[:200]], 24, num_samples=8, seed=0)
     assert np.array_equal(together.values[0], alone_first[0])
     assert np.array_equal(together.values[2], alone_last[0])
+
+
+# -------------------------------------------- inference accuracy optimizations
+def test_direct_first_block_eliminates_monte_carlo_noise_on_single_block(
+    pipeline, series
+):
+    """When horizon <= output_dim, direct_first_block returns exact head quantiles
+    regardless of seed or num_samples."""
+    horizon = pipeline._output_len
+    a = pipeline.predict(series, horizon, num_samples=4, seed=0).values
+    b = pipeline.predict(series, horizon, num_samples=64, seed=99).values
+    assert np.array_equal(a, b)
+
+    # Disabling direct_first_block restores sampled trajectories that vary with seed.
+    s1 = pipeline.predict(
+        series, horizon, num_samples=8, seed=0, direct_first_block=False
+    ).values
+    s2 = pipeline.predict(
+        series, horizon, num_samples=8, seed=1, direct_first_block=False
+    ).values
+    assert not np.array_equal(s1, s2)
+
+
+def test_lhs_and_iid_sampling_both_work_and_engines_agree(pipeline, series):
+    for mode in ("lhs", "iid"):
+        cached = pipeline.predict(
+            series, 48, num_samples=16, seed=0, engine="cached", sampling=mode
+        ).values
+        exact = pipeline.predict(
+            series, 48, num_samples=16, seed=0, engine="exact", sampling=mode
+        ).values
+        scale = np.abs(exact).mean()
+        assert np.abs(cached - exact).max() <= 1e-4 * max(scale, 1.0)
+
+
+def test_multi_context_ensembling_runs_on_long_series_and_dedups_short(pipeline, series):
+    long_series = np.tile(series, 8)  # 2048 points -> [2048, 1024]
+    ens = pipeline.predict(
+        long_series, 32, num_samples=8, seed=0, context_scales=(1.0, 0.5)
+    ).values
+    single = pipeline.predict(
+        long_series, 32, num_samples=8, seed=0, context_scales=None
+    ).values
+    assert ens.shape == single.shape == (1, 3, 32)
+    assert np.isfinite(ens).all()
+    assert (np.diff(ens, axis=1) >= -1e-5).all()
+    assert not np.array_equal(ens, single)
+
+    # Short series (256 <= 1024) deduplicates to a single view.
+    short_ens = pipeline.predict(
+        series, 16, num_samples=8, seed=0, context_scales=(1.0, 0.5)
+    ).values
+    short_single = pipeline.predict(
+        series, 16, num_samples=8, seed=0, context_scales=None
+    ).values
+    assert np.array_equal(short_ens, short_single)
+
+
+def test_preserve_non_negative_clamps_only_non_negative_series(pipeline):
+    """Non-negative contexts never emit negative quantiles when enabled; signed
+    contexts are untouched."""
+    t = np.arange(128, dtype=np.float32)
+    # Near-zero non-negative signal where a random/untrained head emits negative values.
+    non_neg = np.maximum(np.sin(t / 4.0) - 0.5, 0.0).astype(np.float32)
+    clamped = pipeline.predict(
+        non_neg, 16, num_samples=8, seed=0, preserve_non_negative=True
+    ).values
+    assert (clamped >= 0.0).all()
+
+    signed = (np.sin(t / 4.0) - 2.0).astype(np.float32)
+    unclamped_signed = pipeline.predict(
+        signed, 16, num_samples=8, seed=0, preserve_non_negative=True
+    ).values
+    disabled_signed = pipeline.predict(
+        signed, 16, num_samples=8, seed=0, preserve_non_negative=False
+    ).values
+    assert np.array_equal(unclamped_signed, disabled_signed)
+
+
+def test_cached_engine_revin_survives_long_flat_large_magnitude_series(tiny_model):
+    """CachedUnivariateEngine._revin matches CausalReversibleInstanceNorm's
+    non-negative m2 clamp on long flat large-magnitude stretches."""
+    from yug.engine import CachedUnivariateEngine
+
+    eng = CachedUnivariateEngine(tiny_model)
+    flat = torch.full((1, 50, tiny_model.config["patch_len"]), 3302546.5)
+    mask = torch.ones_like(flat, dtype=torch.bool)
+    mask[0, 0, :3] = False
+    x_norm, _, std, _ = eng._revin(flat, mask, None)
+    assert torch.isfinite(x_norm).all()
+    assert torch.isfinite(std).all() and (std > 0).all()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"sampling": "sobol"},
+        {"tail_mode": "pareto"},
+        {"multivariate_rollout": "unknown"},
+        {"context_scales": ()},
+        {"context_scales": (1.5,)},
+    ],
+)
+def test_predict_rejects_invalid_rollout_options(pipeline, series, kwargs):
+    with pytest.raises(ValueError):
+        pipeline.predict(series, 8, **kwargs)

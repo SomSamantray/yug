@@ -11,6 +11,7 @@ from scipy.stats import norm
 from yug.utils import (
     QuantileSampler,
     freq_id,
+    mix_quantile_bands,
     normalize_freq,
     pad_to_patch_multiple,
     patchify,
@@ -193,6 +194,8 @@ def test_sampler_validates_its_inputs():
         QuantileSampler([0.9, 0.1])
     with pytest.raises(ValueError, match="at least two"):
         QuantileSampler([0.5])
+    with pytest.raises(ValueError, match="tail_mode"):
+        QuantileSampler(LEVELS, tail_mode="exponential")
 
     sampler = QuantileSampler(LEVELS)
     qf = np.zeros((3, 4, 5), dtype=np.float32)
@@ -200,3 +203,82 @@ def test_sampler_validates_its_inputs():
         sampler(qf, np.zeros(2))
     with pytest.raises(ValueError, match="quantiles"):
         sampler(np.zeros((3, 2, 5), dtype=np.float32), np.zeros(3))
+
+
+def test_continuous_sampler_is_monotone_and_continuous_across_skewed_band_edges():
+    """Continuous local-slope tails eliminate the skewed-band discontinuity."""
+    sampler = QuantileSampler(LEVELS, tail_mode="continuous")
+    # Strongly right-skewed band that jumps backward under legacy mode.
+    qf = np.tile(np.array([-1.0, -0.9, 0.0, 10.0], dtype=np.float32)[:, None], (1, 1, 3))
+    us = np.concatenate(
+        [
+            np.linspace(0.005, LEVELS[0], 15),
+            np.linspace(LEVELS[0], LEVELS[-1], 25)[1:],
+            np.linspace(LEVELS[-1], 0.995, 15)[1:],
+        ]
+    )
+    drawn = np.stack([sampler(qf, np.array([u]))[0] for u in us])
+    assert np.all(np.diff(drawn, axis=0) >= -1e-5)
+
+    at_hi = sampler(qf, np.array([LEVELS[-1]]))[0]
+    just_past_hi = sampler(qf, np.array([LEVELS[-1] + 1e-4]))[0]
+    assert np.all(just_past_hi >= at_hi)
+    assert np.allclose(just_past_hi, at_hi, atol=0.05)
+
+    at_lo = sampler(qf, np.array([LEVELS[0]]))[0]
+    just_below_lo = sampler(qf, np.array([LEVELS[0] - 1e-4]))[0]
+    assert np.all(just_below_lo <= at_lo)
+    assert np.allclose(just_below_lo, at_lo, atol=0.05)
+
+
+def test_mix_quantile_bands_identity_for_single_component():
+    levels = [0.1, 0.5, 0.9]
+    band = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float32)
+    mixed = mix_quantile_bands(band[None, ...], levels)
+    assert np.allclose(mixed, band)
+
+
+def test_mix_quantile_bands_preserves_disagreement_spread():
+    """A mixture of two shifted distributions is wider than their averaged quantiles."""
+    levels = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+    z = norm.ppf(levels)
+    band_a = np.tile((0.0 + 1.0 * z).astype(np.float32)[:, None], (1, 4))
+    band_b = np.tile((4.0 + 1.0 * z).astype(np.float32)[:, None], (1, 4))
+
+    mixed = mix_quantile_bands(np.stack([band_a, band_b], axis=0), levels)
+    averaged = 0.5 * (band_a + band_b)
+
+    assert mixed.shape == (len(levels), 4)
+    assert np.all(np.diff(mixed, axis=0) >= -1e-6)
+    # Symmetric mixture median stays at 2.0, while 80% interval widens beyond average.
+    assert np.allclose(mixed[4], 2.0, atol=1e-2)
+    assert np.all((mixed[-1] - mixed[0]) > (averaged[-1] - averaged[0]) + 1.0)
+
+
+def test_mix_quantile_bands_handles_degenerate_constant_bands():
+    levels = [0.1, 0.5, 0.9]
+    const = np.full((2, 3, 5), 7.5, dtype=np.float32)
+    mixed = mix_quantile_bands(const, levels)
+    assert np.isfinite(mixed).all()
+    assert np.allclose(mixed, 7.5, atol=1e-4)
+
+
+def test_mix_quantile_bands_validates_inputs():
+    levels = [0.1, 0.5, 0.9]
+    with pytest.raises(ValueError, match="shape"):
+        mix_quantile_bands(np.zeros((3, 5)), levels)
+    with pytest.raises(ValueError, match="quantile_levels"):
+        mix_quantile_bands(np.zeros((2, 4, 5)), levels)
+    with pytest.raises(ValueError, match="at least two"):
+        mix_quantile_bands(np.zeros((2, 1, 5)), [0.5])
+    with pytest.raises(ValueError, match="ascending"):
+        mix_quantile_bands(np.zeros((2, 3, 5)), [0.9, 0.5, 0.1])
+    with pytest.raises(ValueError, match="weights"):
+        mix_quantile_bands(np.zeros((2, 3, 5)), levels, weights=[-1.0, 1.0])
+
+
+def test_continuous_sampler_stays_finite_on_extreme_unit_draws():
+    sampler = QuantileSampler(LEVELS, tail_mode="continuous")
+    qf = np.tile(np.array([-1.0, -0.5, 0.0, 2.0], dtype=np.float32)[:, None], (2, 1, 4))
+    drawn = sampler(qf, np.array([0.0, 1.0]))
+    assert np.isfinite(drawn).all()

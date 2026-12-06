@@ -13,6 +13,7 @@ import re
 from collections.abc import Sequence
 
 import numpy as np
+from scipy.special import ndtr, ndtri
 from scipy.stats import norm
 
 __all__ = [
@@ -21,6 +22,7 @@ __all__ = [
     "pad_to_patch_multiple",
     "patchify",
     "QuantileSampler",
+    "mix_quantile_bands",
     "FREQ_CORE",
 ]
 
@@ -176,17 +178,24 @@ class QuantileSampler:
     this bit-for-bit identical to the scalar reference implementation.
     """
 
-    def __init__(self, quantile_levels: Sequence[float]) -> None:
+    def __init__(
+        self, quantile_levels: Sequence[float], *, tail_mode: str = "legacy"
+    ) -> None:
         levels = [float(q) for q in quantile_levels]
         if list(levels) != sorted(levels):
             raise ValueError(f"quantile_levels must be ascending, got {levels}")
         if len(levels) < 2:
             raise ValueError("need at least two quantile levels to sample")
+        if tail_mode not in ("legacy", "continuous"):
+            raise ValueError(
+                f"tail_mode must be 'legacy' or 'continuous', got {tail_mode!r}"
+            )
 
         self.levels = np.asarray(levels, dtype=np.float64)
+        self.tail_mode = tail_mode
         self.median_idx = int(np.argmin(np.abs(self.levels - 0.5)))
         # Width of the predicted band measured in standard normal units, used
-        # to convert the band into a sigma for the tail draws.
+        # to convert the band into a sigma for legacy tail draws.
         #
         # Deliberately left as np.float64 rather than a Python float: under
         # NEP 50 a float32 array divided by a Python float stays float32, but
@@ -194,6 +203,12 @@ class QuantileSampler:
         # implementation promotes, and the tail values differ in the last bits
         # if we do not. Do not "simplify" this with float().
         self.ppf_span = norm.ppf(self.levels[-1]) - norm.ppf(self.levels[0])
+
+        z_levels = ndtri(self.levels)
+        self._z_lo = float(z_levels[0])
+        self._z_hi = float(z_levels[-1])
+        self._dz_lo = float(z_levels[1] - z_levels[0])
+        self._dz_hi = float(z_levels[-1] - z_levels[-2])
 
     def __call__(self, qf: np.ndarray, us: np.ndarray) -> np.ndarray:
         """``qf`` ``(N, Q, out)`` ascending in Q, ``us`` ``(N,)`` -> ``(N, out)``."""
@@ -230,10 +245,156 @@ class QuantileSampler:
                 vals[at_hi] = qf64[rows[at_hi], n_q - 1]
             res[idx] = vals.astype(np.float32)
 
-        idx = np.nonzero(~interior)[0]
-        if idx.size:
-            median = qf[idx, self.median_idx]
-            sigma = (qf[idx, -1] - qf[idx, 0]) / self.ppf_span
-            res[idx] = (median + norm.ppf(us[idx])[:, None] * sigma).astype(np.float32)
+        if self.tail_mode == "legacy":
+            idx = np.nonzero(~interior)[0]
+            if idx.size:
+                median = qf[idx, self.median_idx]
+                sigma = (qf[idx, -1] - qf[idx, 0]) / self.ppf_span
+                res[idx] = (median + norm.ppf(us[idx])[:, None] * sigma).astype(
+                    np.float32
+                )
+            return res
+
+        # Continuous endpoint-pinned Gaussian tails using the local slope of
+        # each outer quantile interval: strictly monotone and continuous across
+        # q_min and q_max even for strongly skewed distributions.
+        lo_idx = np.nonzero(us < lo)[0]
+        if lo_idx.size:
+            q0 = qf[lo_idx, 0].astype(np.float64)
+            q1 = qf[lo_idx, 1].astype(np.float64)
+            sigma_lo = (q1 - q0) / self._dz_lo
+            z = ndtri(np.clip(us[lo_idx], 1e-12, lo))[:, None]
+            res[lo_idx] = (q0 + (z - self._z_lo) * sigma_lo).astype(np.float32)
+
+        hi_idx = np.nonzero(us > hi)[0]
+        if hi_idx.size:
+            q_end = qf[hi_idx, -1].astype(np.float64)
+            q_prev = qf[hi_idx, -2].astype(np.float64)
+            sigma_hi = (q_end - q_prev) / self._dz_hi
+            z = ndtri(np.clip(us[hi_idx], hi, 1.0 - 1e-12))[:, None]
+            res[hi_idx] = (q_end + (z - self._z_hi) * sigma_hi).astype(np.float32)
 
         return res
+
+
+def mix_quantile_bands(
+    bands: np.ndarray,
+    quantile_levels: Sequence[float],
+    weights: Sequence[float] | None = None,
+    *,
+    n_iter: int = 24,
+) -> np.ndarray:
+    """Invert the exact mixture CDF of ``K`` quantile bands ``(K, Q, T) -> (Q, T)``.
+
+    Each component band ``k`` defines a continuous CDF ``F_k(y)``: piecewise
+    linear across its interior quantile knots ``[q_0, q_{Q-1}]`` with
+    endpoint-pinned local-slope Gaussian tails outside. The returned band holds
+    the quantiles of the weighted mixture ``F(y) = sum_k w_k F_k(y)``, solved
+    by vectorised bisection.
+
+    Unlike plain quantile averaging, mixture-CDF inversion preserves epistemic
+    disagreement between views (for example, when different context windows see
+    different local regimes), improving both probabilistic sharpness and
+    interval calibration.
+    """
+    arr = np.asarray(bands, dtype=np.float64)
+    if arr.ndim != 3:
+        raise ValueError(f"bands must have shape (K, Q, T), got {arr.shape}")
+    k, n_q, t_len = arr.shape
+    levels_list = [float(q) for q in quantile_levels]
+    if len(levels_list) != n_q:
+        raise ValueError(
+            f"bands has {n_q} quantiles but {len(levels_list)} quantile_levels were given"
+        )
+    if n_q < 2:
+        raise ValueError("need at least two quantile levels to mix")
+    if levels_list != sorted(levels_list) or any(
+        not (0.0 < q < 1.0) for q in levels_list
+    ):
+        raise ValueError(
+            f"quantile_levels must be ascending values in (0, 1), got {levels_list}"
+        )
+    levels = np.asarray(levels_list, dtype=np.float64)
+    if k == 0:
+        raise ValueError("bands must contain at least one component")
+    if k == 1:
+        return np.sort(arr[0], axis=0).astype(np.float32)
+
+    if weights is None:
+        w = np.full((k, 1), 1.0 / k, dtype=np.float64)
+    else:
+        w_arr = np.asarray(weights, dtype=np.float64)
+        if w_arr.shape != (k,) or np.any(w_arr < 0) or np.sum(w_arr) <= 0:
+            raise ValueError(
+                f"weights must be {k} non-negative numbers with positive sum"
+            )
+        w = (w_arr / np.sum(w_arr))[:, None]
+
+    qf = np.sort(arr, axis=1)
+    q_lo = qf[:, 0, :]
+    q_hi = qf[:, -1, :]
+
+    z_levels = ndtri(levels)
+    z_lo = float(z_levels[0])
+    z_hi = float(z_levels[-1])
+    dz_lo = float(z_levels[1] - z_levels[0])
+    dz_hi = float(z_levels[-1] - z_levels[-2])
+
+    sigma_lo = (qf[:, 1, :] - q_lo) / dz_lo
+    sigma_hi = (q_hi - qf[:, -2, :]) / dz_hi
+    has_lo_tail = sigma_lo > 1e-12
+    has_hi_tail = sigma_hi > 1e-12
+    safe_sigma_lo = np.where(has_lo_tail, sigma_lo, 1.0)
+    safe_sigma_hi = np.where(has_hi_tail, sigma_hi, 1.0)
+
+    # Every target quantile q in [q_0, q_{Q-1}] of F = sum_k w_k F_k is bounded
+    # tightly by [min_k q_{k,0}, max_k q_{k,Q-1}].
+    y_min = np.min(q_lo, axis=0)
+    y_max = np.max(q_hi, axis=0)
+    pad = np.where(y_max - y_min < 1e-12, 1e-6, 0.0)
+    y_min = y_min - pad
+    y_max = y_max + pad
+
+    dq = np.diff(levels)
+    dy = np.diff(qf, axis=1)
+    pos_dy = dy > 1e-12
+    inv_dy = np.where(pos_dy, 1.0 / np.where(pos_dy, dy, 1.0), 0.0)
+
+    def _eval_cdf(y: np.ndarray) -> np.ndarray:
+        y_e = y[None, None, :]
+        frac = np.where(
+            pos_dy,
+            np.clip((y_e - qf[:, :-1, :]) * inv_dy, 0.0, 1.0),
+            (y_e >= qf[:, :-1, :]).astype(np.float64),
+        )
+        cdf = levels[0] + np.sum(frac * dq[None, :, None], axis=1)
+
+        below = y[None, :] < q_lo
+        if np.any(below):
+            z_b = np.clip(z_lo + (y[None, :] - q_lo) / safe_sigma_lo, -8.0, 0.0)
+            tail_lo = np.where(has_lo_tail, ndtr(z_b), 0.0)
+            cdf = np.where(below, tail_lo, cdf)
+
+        above = y[None, :] > q_hi
+        if np.any(above):
+            z_a = np.clip(z_hi + (y[None, :] - q_hi) / safe_sigma_hi, 0.0, 8.0)
+            tail_hi = np.where(has_hi_tail, ndtr(z_a), 1.0)
+            cdf = np.where(above, tail_hi, cdf)
+
+        return np.sum(cdf * w, axis=0)
+
+    out = np.empty((n_q, t_len), dtype=np.float32)
+    prev_lo = y_min
+    for qi, target_q in enumerate(levels):
+        lo_b = prev_lo.copy()
+        hi_b = y_max.copy()
+        for _ in range(n_iter):
+            mid = 0.5 * (lo_b + hi_b)
+            go_right = _eval_cdf(mid) < target_q
+            lo_b = np.where(go_right, mid, lo_b)
+            hi_b = np.where(go_right, hi_b, mid)
+        res_q = 0.5 * (lo_b + hi_b)
+        out[qi] = res_q.astype(np.float32)
+        prev_lo = res_q
+
+    return np.sort(out, axis=0)
