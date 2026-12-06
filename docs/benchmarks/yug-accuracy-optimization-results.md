@@ -83,6 +83,67 @@
 
 ---
 
+## Official GIFT-Eval Benchmark (`Salesforce/GiftEval`, 27 Configs Across All 7 Domains)
+
+Evaluated using the official `salesforce-gift-eval` harness and `gluonts.model.evaluate_forecasts` (`notebooks/gift_eval.ipynb` protocol, univariate `YugPredictor`, `seed=0`, `context_length=2048`) on a Google Colab NVIDIA Tesla T4 GPU across **27 configurations (21,691 test forecast windows)** spanning all 7 GIFT-Eval domains and all 3 horizon terms (`short`, `medium` `H=480`, `long` `H=720`).
+
+### Aggregate Results (GIFT-Eval Geometric Mean Ratio vs. `v0.1.2`)
+
+| Configuration | Subset | Configs | GeoWQL (CRPS) Δ | WQL Wins | GeoMASE Δ | MASE Wins | GeoMAE Δ | GeoMSIS Δ | MSIS Wins | Wall Time |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **After (Default)** | **All** | **27** | **-3.25%** | **25/27** | **-2.01%** | **25/27** | **-2.16%** | **-15.85%** | **27/27** | `403.1s -> 791.2s` |
+| After (Default) | Short | 19 | -2.92% | 18/19 | -2.07% | 18/19 | -2.18% | -13.89% | 19/19 | `291.3s -> 624.8s` |
+| After (Default) | Medium / Long | 8 | -4.04% | 7/8 | -1.85% | 7/8 | -2.11% | -20.34% | 8/8 | `111.8s -> 166.4s` |
+| **After (`context_scales=None`)** | **All** | **27** | **-1.21%** | **25/27** | **-1.03%** | **25/27** | **-1.04%** | **-6.86%** | **25/27** | **`403.1s -> 349.4s` (13% faster)** |
+| After (`context_scales=None`) | Short | 19 | -1.25% | 18/19 | -0.99% | 19/19 | -1.06% | -8.80% | 19/19 | `291.3s -> 272.1s` |
+| After (`context_scales=None`) | Medium / Long | 8 | -1.11% | 7/8 | -1.12% | 6/8 | -0.97% | -2.09% | 6/8 | **`111.8s -> 77.3s` (31% faster)** |
+
+### By GIFT-Eval Domain (After Default vs. `v0.1.2`)
+
+| Domain | Configs | GeoWQL (CRPS) Δ | GeoMASE Δ | GeoMSIS Δ |
+|---|---:|---:|---:|---:|
+| **Nature** | 4 | **-5.59%** | **-3.60%** | **-24.90%** |
+| **Energy** | 9 | **-5.27%** | **-3.29%** | **-20.68%** |
+| **Econ/Fin** | 2 | **-3.51%** | **-1.39%** | **-1.23%** |
+| **Web/CloudOps** | 4 | **-1.75%** | **-0.39%** | **-14.77%** |
+| **Sales** | 2 | **-1.53%** | **-0.84%** | **-14.05%** |
+| **Transport** | 3 | **-1.04%** | **-0.47%** | **-7.11%** |
+| **Healthcare** | 3 | +0.98% | **-0.82%** | **-7.74%** |
+
+### Per-Config Official GIFT-Eval Breakdown (`v0.1.2` -> After Default / Single-Pass)
+
+| GIFT-Eval Config | Domain | Windows | `H` | Default WQL Δ | Default MASE Δ | Default MSIS Δ | Single-Pass WQL Δ | Single-Pass MASE Δ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `m4_weekly/short` | Econ/Fin | 359 | 13 | -2.25% | -2.36% | -0.84% | -0.91% | -0.27% |
+| `m4_hourly/short` | Econ/Fin | 414 | 48 | -4.77% | -0.41% | -1.62% | -4.77% | -0.41% |
+| `ett1/H/short` | Energy | 140 | 48 | -3.33% | -2.65% | -14.48% | -0.66% | -0.70% |
+| `ett1/H/medium` | Energy | 28 | 480 | -9.56% | -4.19% | -17.31% | -1.20% | -1.54% |
+| `ett1/H/long` | Energy | 21 | 720 | -3.39% | -1.12% | -17.96% | -0.58% | +0.01% |
+| `ett2/H/short` | Energy | 140 | 48 | -1.51% | -0.62% | -9.92% | -0.81% | -0.72% |
+| `ett2/H/medium` | Energy | 28 | 480 | -6.20% | -3.86% | -31.52% | -1.41% | -0.81% |
+| `ett2/H/long` | Energy | 21 | 720 | +4.20% | +3.95% | -7.02% | +0.68% | +0.59% |
+| `solar/H/short` | Energy | 2,603 | 48 | -14.79% | -10.99% | -47.61% | -3.14% | -3.22% |
+| `solar/H/medium` | Energy | 274 | 480 | -6.64% | -4.85% | -22.90% | -4.75% | -4.62% |
+| `electricity/H/short` | Energy | 7,400 | 48 | -4.99% | -4.62% | -7.53% | -0.79% | -0.52% |
+| `hospital/short` | Healthcare | 767 | 12 | -1.37% | -0.82% | -4.36% | -1.37% | -0.82% |
+| `covid_deaths/short` | Healthcare | 266 | 30 | +4.87% | -0.81% | -13.09% | +4.87% | -0.81% |
+| `us_births/D/short` | Healthcare | 20 | 30 | -0.45% | -0.83% | -5.51% | -0.71% | -1.54% |
+| `jena_weather/H/short` | Nature | 399 | 48 | -13.19% | -9.09% | -25.80% | -2.14% | -0.64% |
+| `jena_weather/H/medium` | Nature | 42 | 480 | -5.63% | -2.44% | -28.53% | -0.54% | -1.00% |
+| `saugeenday/D/short` | Nature | 20 | 30 | -1.12% | -1.53% | -26.80% | -2.10% | -1.67% |
+| `kdd_cup_2018_with_missing/D/short` | Nature | 540 | 30 | -1.92% | -1.13% | -18.07% | -1.92% | -1.13% |
+| `restaurant/short` | Sales | 807 | 30 | -1.07% | -0.76% | -8.65% | -1.07% | -0.76% |
+| `hierarchical_sales/D/short` | Sales | 826 | 30 | -1.98% | -0.92% | -19.14% | -1.76% | -0.90% |
+| `SZ_TAXI/H/short` | Transport | 312 | 48 | -0.79% | -0.57% | -6.46% | -0.79% | -0.57% |
+| `M_DENSE/H/short` | Transport | 600 | 48 | -1.94% | -0.67% | -9.61% | -0.69% | -0.29% |
+| `LOOP_SEATTLE/D/short` | Transport | 646 | 30 | -0.39% | -0.16% | -5.20% | -0.39% | -0.16% |
+| `bizitobs_l2c/H/short` | Web/CloudOps | 42 | 48 | -0.50% | +1.76% | -18.32% | -2.29% | -2.25% |
+| `bizitobs_l2c/H/medium` | Web/CloudOps | 7 | 480 | -2.10% | -1.94% | -9.41% | -0.47% | -1.03% |
+| `bizitobs_l2c/H/long` | Web/CloudOps | 7 | 720 | -2.35% | -0.04% | -24.78% | -0.55% | -0.50% |
+| `bitbrains_fast_storage/H/short` | Web/CloudOps | 5,000 | 48 | -2.02% | -1.30% | -5.18% | -2.02% | -1.30% |
+
+---
+
 ## Ablation & Hyperparameter Selection Record
 
 ### Kept Changes (Empirically Validated on DEV and Unseen HOLDOUT)
