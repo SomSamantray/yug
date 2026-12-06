@@ -90,11 +90,34 @@ def test_inference_config_derives_from_the_architecture():
 
 
 @pytest.mark.parametrize(
-    "kwargs", [{"engine": "turbo"}, {"pad_side": "middle"}, {"num_samples": 0}]
+    "kwargs",
+    [
+        {"engine": "turbo"},
+        {"pad_side": "middle"},
+        {"num_samples": 0},
+        {"sampling": "sobol"},
+        {"tail_mode": "pareto"},
+        {"multivariate_rollout": "magic"},
+        {"context_scales": ()},
+        {"context_scales": (1.5,)},
+        {"context_scales": (0.0,)},
+    ],
 )
 def test_prediction_config_rejects_nonsense(kwargs):
     with pytest.raises(ValueError):
         PredictionConfig(**kwargs)
+
+
+def test_prediction_config_optimized_defaults():
+    cfg = PredictionConfig()
+    assert cfg.context_length == 2048
+    assert cfg.num_samples == 64
+    assert cfg.sampling == "lhs"
+    assert cfg.tail_mode == "continuous"
+    assert cfg.direct_first_block is True
+    assert cfg.context_scales == (1.0, 0.5)
+    assert cfg.multivariate_rollout == "cached_univariate"
+    assert cfg.preserve_non_negative is True
 
 
 def test_default_context_length_is_the_trained_window():

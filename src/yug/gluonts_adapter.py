@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 
-from .pipeline import YugPipeline
+from .pipeline import _UNSET, YugPipeline
 from .utils import normalize_freq
 
 logger = logging.getLogger(__name__)
@@ -57,7 +57,7 @@ class YugPredictor:
         *,
         freq: str = "D",
         prediction_length: int | None = None,
-        num_samples: int = 100,
+        num_samples: int | None = None,
         # The window Yug was trained on and its GIFT-Eval scores were made at.
         context_length: int | None = 2048,
         engine: str = "cached",
@@ -65,17 +65,31 @@ class YugPredictor:
         seed: int = 0,
         target_index: int = 0,
         lead_time: int = 0,
+        sampling: str | None = None,
+        tail_mode: str | None = None,
+        direct_first_block: bool | None = None,
+        context_scales: tuple[float, ...] | list[float] | None = _UNSET,
+        multivariate_rollout: str | None = None,
+        preserve_non_negative: bool | None = None,
     ) -> None:
         self.pipeline = pipeline
         self.freq = str(freq)
         self.prediction_length = prediction_length
-        self.num_samples = int(num_samples)
+        self.num_samples = int(
+            pipeline.defaults.num_samples if num_samples is None else num_samples
+        )
         self.lead_time = int(lead_time)
         self.context_length = context_length
         self.engine = engine
         self.pad_side = pad_side
         self.seed = int(seed)
         self.target_index = int(target_index)
+        self.sampling = sampling
+        self.tail_mode = tail_mode
+        self.direct_first_block = direct_first_block
+        self.context_scales = context_scales
+        self.multivariate_rollout = multivariate_rollout
+        self.preserve_non_negative = preserve_non_negative
 
         self.quantile_levels: list[float] = list(pipeline.quantile_levels)
         self.quantile_keys = [str(q) for q in self.quantile_levels]
@@ -154,6 +168,12 @@ class YugPredictor:
                 engine=self.engine,
                 pad_side=self.pad_side,
                 seed=rng,
+                sampling=self.sampling,
+                tail_mode=self.tail_mode,
+                direct_first_block=self.direct_first_block,
+                context_scales=self.context_scales,
+                multivariate_rollout=self.multivariate_rollout,
+                preserve_non_negative=self.preserve_non_negative,
             )
 
             seq_len = target.shape[-1] if target.ndim == 2 else len(target)
